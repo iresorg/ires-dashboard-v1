@@ -3,6 +3,7 @@ import Cookies from "js-cookie";
 
 declare module "axios" {
   export interface AxiosRequestConfig {
+    /** Keep for callers that still set it; session expiry always redirects. */
     skipAuthRedirect?: boolean;
   }
 }
@@ -28,8 +29,38 @@ api.interceptors.request.use(
   }
 );
 
-const isSessionEndpoint = (url = "") =>
-  url.includes("/users/profile") || url.includes("/auth/");
+/** Login / password flows where 401 means bad input, not a dead session. */
+const isCredentialAuthUrl = (url = "") =>
+  /\/auth\/(login|register|forgot-password|reset-password|change-password)(\/|\?|$)/.test(
+    url
+  );
+
+const readErrorMessage = (error: {
+  response?: { data?: { message?: string | string[] } };
+}): string => {
+  const message = error.response?.data?.message;
+  if (typeof message === "string") return message;
+  if (Array.isArray(message)) return message.join(" ");
+  return "";
+};
+
+const isSessionExpiredMessage = (message: string) => {
+  const text = message.toLowerCase();
+  return (
+    text.includes("token has expired") ||
+    text.includes("please login again") ||
+    text.includes("session has ended") ||
+    text.includes("token not found in header") ||
+    text.includes("invalid or expired token")
+  );
+};
+
+const redirectToLogin = () => {
+  Cookies.remove("token");
+  if (window.location.pathname !== "/login") {
+    window.location.href = "/login";
+  }
+};
 
 // Response interceptor
 api.interceptors.response.use(
@@ -37,19 +68,18 @@ api.interceptors.response.use(
   async (error) => {
     const status = error.response?.status;
     const url = String(error.config?.url || "");
-    const skipAuthRedirect = Boolean(error.config?.skipAuthRedirect);
+    const message = readErrorMessage(error);
 
-    // 403 is "not allowed", not "session expired". Never log the user out for it.
-    // 401 on a feature endpoint (like subscription plans) should stay on the page.
-    if (
-      status === 401 &&
-      !skipAuthRedirect &&
-      isSessionEndpoint(url) &&
-      window.location.pathname !== "/login"
-    ) {
-      Cookies.remove("token");
-      window.location.href = "/login";
+    // 403 is "not allowed" — stay on the page.
+    // 401 (or an expired-session message) on app APIs → login.
+    const shouldLogin =
+      !isCredentialAuthUrl(url) &&
+      (status === 401 || isSessionExpiredMessage(message));
+
+    if (shouldLogin) {
+      redirectToLogin();
     }
+
     return Promise.reject(error);
   }
 );
